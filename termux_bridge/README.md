@@ -199,10 +199,30 @@ read/write, which mtkclient's existing retry loops already handle. Not
 yet re-tested on real hardware since this
 fix - that's the next thing to try.
 
+**Also confirmed on real hardware, and fixed**: after the close()/connect()
+fix above, the next run got past the fd/libusb layer cleanly (no wrap
+errors at all) but then looped forever on `Preloader - [LIB]: Status:
+Handshake failed, retrying...` - hundreds of attempts, same valid USB
+handle the whole time, never succeeding. Root cause: `set_line_coding()`
+and `setcontrollinestate()` were no-ops in this backend, on the assumption
+that Preloader/BROM's handshake didn't need real CDC line-coding setup.
+Wrong - the real (pyusb-based) `UsbClass` backend always sends a genuine
+`SET_LINE_CODING` (921600 8N1) and `SET_CONTROL_LINE_STATE` (RTS asserted)
+control transfer right before the handshake bytes, and MTK's Preloader/
+BROM VCOM firmware apparently needs to see those before it'll answer on
+the bulk endpoints at all - explaining a device that enumerates, claims,
+and accepts bulk transfers at the USB layer while never actually
+responding to the handshake protocol itself. Fixed by implementing both
+as real CDC control transfers through this backend's own
+`libusb_control_transfer` binding, matching `usblib.py`'s request-type
+bits and line-coding structure exactly. Verified in the sandbox that the
+bmRequestType/bRequest/wValue/data length sent for both calls match
+upstream byte-for-byte. Not yet re-tested on real hardware since this fix.
+
 **Still not fully verified**: a complete `printgpt` run (bulk-transfer
 exploit chain through to a printed GPT dump) succeeding end-to-end on
-real hardware. The fd-handoff and BROM-handshake layers are now proven;
-this is what's left.
+real hardware. The fd-handoff, BROM-handshake, and now line-coding setup
+layers are all addressed; this is what's left.
 
 ## Cautions (carried forward - read before doing anything beyond `printgpt`)
 

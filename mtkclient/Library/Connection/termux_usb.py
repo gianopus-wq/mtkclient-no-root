@@ -652,14 +652,71 @@ class TermuxUsbClass(DeviceClass):
             return [self.DeviceClass(self.vid, self.pid)]
         return []
 
+    # CDC-ACM class-specific control requests (bRequest values), kept as
+    # plain local constants that mirror usblib.py's CdcCmds class rather
+    # than importing it, so this backend still doesn't require pyusb to be
+    # installed (see the module docstring).
+    _CDC_SET_LINE_CODING = 0x20
+    _CDC_SET_CONTROL_LINE_STATE = 0x22
+
     def set_line_coding(self, baudrate=None, parity=0, databits=8, stopbits=1, isFtdi=False):
-        # Preloader/BROM modes used by this bridge don't negotiate CDC line
-        # coding the way a real serial port does; no-op kept only so that
-        # Port.run_handshake()'s unconditional call doesn't blow up.
-        return
+        # IMPORTANT: this was a no-op in an earlier version of this file,
+        # on the assumption that Preloader/BROM's handshake doesn't need CDC
+        # line coding set up. Real-device testing showed that assumption was
+        # wrong: with this as a no-op, the device enumerated fine, the
+        # handle was claimed fine, bulk transfers technically went through,
+        # but run_handshake() never got a correct echo back - run after run,
+        # with a valid USB connection the whole time. MTK's Preloader/BROM
+        # VCOM firmware emulates a CDC-ACM virtual serial port, and (like a
+        # real one) appears to only start answering on the bulk endpoints
+        # once it has seen a genuine SET_LINE_CODING control transfer - the
+        # real (pyusb-based) UsbClass backend always sends one unconditionally
+        # before the handshake, which this backend was skipping. Mirrors
+        # usblib.py's set_line_coding() bit-for-bit (same request-type bits,
+        # same 7-byte line-coding structure), just issued through our own
+        # ctrl_transfer() instead of pyusb's.
+        sbits = {1: 0, 1.5: 1, 2: 2}
+        stopbits_code = sbits.get(stopbits, 0)
+        baudrate = baudrate or 0
+        linecode = bytes([
+            baudrate & 0xff,
+            (baudrate >> 8) & 0xff,
+            (baudrate >> 16) & 0xff,
+            (baudrate >> 24) & 0xff,
+            stopbits_code,
+            parity or 0,
+            databits or 0,
+        ])
+        txdir = 0  # 0:OUT, 1:IN
+        req_type = 1  # 0:std, 1:class, 2:vendor
+        recipient = 1  # 0:device, 1:interface, 2:endpoint, 3:other
+        bm_request_type = (txdir << 7) + (req_type << 5) + recipient
+        w_index = 1 if isFtdi else 0
+        try:
+            self.ctrl_transfer(bm_request_type, self._CDC_SET_LINE_CODING,
+                                w_value=0, w_index=w_index, data_or_w_length=linecode)
+        except Exception as e:
+            self.debug(f"set_line_coding failed (continuing): {e}")
 
     def setcontrollinestate(self, rts=None, dtr=None, is_ftdi=False):
-        return
+        # Same story as set_line_coding() above - a real SET_CONTROL_LINE_STATE
+        # (asserting RTS) is what the real UsbClass backend always sends
+        # right before the handshake, and was missing here.
+        ctrlstate = (2 if rts else 0) + (1 if dtr else 0)
+        if is_ftdi:
+            ctrlstate += (1 << 8) if dtr is not None else 0
+            ctrlstate += (2 << 8) if rts is not None else 0
+        txdir = 0  # 0:OUT, 1:IN
+        req_type = 2 if is_ftdi else 1  # 0:std, 1:class, 2:vendor
+        recipient = 0 if is_ftdi else 1  # 0:device, 1:interface, 2:endpoint, 3:other
+        bm_request_type = (txdir << 7) + (req_type << 5) + recipient
+        b_request = 1 if is_ftdi else self._CDC_SET_CONTROL_LINE_STATE
+        w_index = 1 if is_ftdi else 0
+        try:
+            self.ctrl_transfer(bm_request_type, b_request, w_value=ctrlstate,
+                                w_index=w_index, data_or_w_length=0)
+        except Exception as e:
+            self.debug(f"setcontrollinestate failed (continuing): {e}")
 
     class DeviceClass:
         vid = 0
