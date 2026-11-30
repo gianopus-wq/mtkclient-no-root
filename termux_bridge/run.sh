@@ -22,12 +22,29 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WRAPPER="$SCRIPT_DIR/run_mtk_wrapper.sh"
 PREWARM_LOG="$(mktemp "${TMPDIR:-/data/data/com.termux/files/usr/tmp}/mtk_prewarm.XXXXXX")"
 PREWARM_PID=""
+TERMUX_USB_PID=""
 
+# Runs on every exit path (normal, early failure, or Ctrl+C/kill): kills
+# anything still running, ALWAYS shows whatever prewarm_runner.py/mtk.py
+# printed before cleaning up (a prior version of this script could delete
+# the log before showing it on Ctrl+C, and didn't actually stop the script
+# afterward - fixed here by explicitly re-exiting after cleanup).
 cleanup() {
+    local rc=$?
+    trap - EXIT INT TERM
+    if [ -n "$TERMUX_USB_PID" ] && kill -0 "$TERMUX_USB_PID" 2>/dev/null; then
+        kill "$TERMUX_USB_PID" 2>/dev/null
+    fi
     if [ -n "$PREWARM_PID" ] && kill -0 "$PREWARM_PID" 2>/dev/null; then
         kill "$PREWARM_PID" 2>/dev/null
     fi
+    if [ -f "$PREWARM_LOG" ] && [ -s "$PREWARM_LOG" ]; then
+        echo
+        echo "----- prewarm/mtk.py output -----"
+        cat "$PREWARM_LOG"
+    fi
     rm -f "$PREWARM_LOG"
+    exit "$rc"
 }
 trap cleanup EXIT INT TERM
 
@@ -64,8 +81,7 @@ while [ "$elapsed" -lt "$READY_TIMEOUT" ]; do
         break
     fi
     if ! kill -0 "$PREWARM_PID" 2>/dev/null; then
-        echo "Pre-warm process exited early - something failed during import/setup:"
-        cat "$PREWARM_LOG"
+        echo "Pre-warm process exited early - see output below for why."
         exit 1
     fi
     sleep 1
@@ -73,8 +89,7 @@ while [ "$elapsed" -lt "$READY_TIMEOUT" ]; do
 done
 
 if [ "$ready" -ne 1 ]; then
-    echo "Pre-warm process never signaled ready within ${READY_TIMEOUT}s. Output so far:"
-    cat "$PREWARM_LOG"
+    echo "Pre-warm process never signaled ready within ${READY_TIMEOUT}s."
     exit 1
 fi
 
@@ -119,11 +134,31 @@ echo "A permission popup should appear now - approve it within ~3 seconds."
 # "bash" and an absolute path with no spaces in it. The relay this invokes
 # is intentionally tiny (see run_mtk_wrapper.sh) - all the real work was
 # already done by the pre-warmed process above.
-termux-usb -r -e "bash $WRAPPER" "$DEV"
+#
+# Run it with our own watchdog timeout rather than waiting on it forever:
+# some Termux:API builds never return from this call if the permission
+# popup auto-dismisses (e.g. because BROM mode disappeared while it was
+# still on screen) instead of being explicitly approved/denied.
+termux-usb -r -e "bash $WRAPPER" "$DEV" &
+TERMUX_USB_PID=$!
+
+POPUP_TIMEOUT="${MTK_BRIDGE_POPUP_TIMEOUT:-15}"
+elapsed=0
+while kill -0 "$TERMUX_USB_PID" 2>/dev/null; do
+    if [ "$elapsed" -ge "$POPUP_TIMEOUT" ]; then
+        echo
+        echo "termux-usb hasn't returned after ${POPUP_TIMEOUT}s - the permission"
+        echo "popup most likely closed/timed out without being approved in time."
+        echo "Giving up on this attempt; re-run $0 and try to be quicker to tap Allow."
+        exit 1
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+done
+wait "$TERMUX_USB_PID"
+TERMUX_USB_PID=""
 
 # The pre-warmed process receives the fd via the relay and runs the actual
-# mtk.py command from here - wait for it and surface its output/exit code.
+# mtk.py command from here - wait for it; cleanup() above shows its output.
 wait "$PREWARM_PID"
-RC=$?
-cat "$PREWARM_LOG"
-exit "$RC"
+exit $?
