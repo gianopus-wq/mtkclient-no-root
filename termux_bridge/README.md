@@ -84,15 +84,17 @@ termux_bridge/run.sh
   -> waits for that "ready" line (whole-second polling - Termux's shell
      doesn't reliably support `sleep 0.1`), THEN tells you to do the
      physical connect, THEN polls `termux-usb -l` for a device path
-  -> termux-usb -r -e "bash <absolute-path>/run_mtk_wrapper.sh" "$DEV"
+  -> termux-usb -r -e "<absolute-path>/python3 <absolute-path>/fd_relay.py" "$DEV"
        (device path LAST, after -e <command> - putting it earlier gives
        "termux-usb: too many arguments"; the command string is split on
        whitespace by termux-usb's own callback binary, NOT run through a
-       shell - so it must be exactly "bash" + one absolute path, no
-       quoting tricks, no inline env vars)
-termux_bridge/run_mtk_wrapper.sh   (receives the USB fd as $1)
-  -> near-instant: just execs fd_relay.py "$1", nothing heavier
-termux_bridge/fd_relay.py
+       shell - so it must be exactly two absolute paths, no quoting
+       tricks, no inline env vars. This invokes fd_relay.py DIRECTLY -
+       no intermediate shell wrapper script - since every process
+       fork+exec in this window eats into however long BROM mode stays
+       up; termux-usb appends the granted fd as one more argument when
+       it execs this, landing exactly where fd_relay.py expects it)
+termux_bridge/fd_relay.py   (receives the USB fd as argv[1])
   -> connects to the pre-warmed process's Unix socket and hands the fd
      across via socket.send_fds() (stdlib SCM_RIGHTS) - imports almost
      nothing itself, so this step costs milliseconds

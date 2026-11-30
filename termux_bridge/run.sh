@@ -19,7 +19,7 @@
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-WRAPPER="$SCRIPT_DIR/run_mtk_wrapper.sh"
+RELAY="$SCRIPT_DIR/fd_relay.py"
 PREWARM_LOG="$(mktemp "${TMPDIR:-/data/data/com.termux/files/usr/tmp}/mtk_prewarm.XXXXXX")"
 PREWARM_PID=""
 TERMUX_USB_PID=""
@@ -59,6 +59,12 @@ fi
 if ! command -v termux-usb >/dev/null 2>&1; then
     echo "termux-usb not found. Install Termux:API (the app) and the Termux:API"
     echo "package: pkg install termux-api"
+    exit 1
+fi
+
+PYTHON3="$(command -v python3 || true)"
+if [ -z "$PYTHON3" ]; then
+    echo "python3 not found on PATH."
     exit 1
 fi
 
@@ -131,16 +137,22 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
 
     echo "Device detected at: $DEV - requesting permission now..."
     # Device path goes LAST, after -e <command>. The command string is split
-    # on whitespace (not shell-interpreted), so it must be exactly two
-    # words: "bash" and an absolute path with no spaces in it. The relay
-    # this invokes is intentionally tiny (see run_mtk_wrapper.sh) - all the
-    # real work was already done by the pre-warmed process above.
+    # on whitespace (not shell-interpreted, no $VARs), so it must be exactly
+    # two words: an absolute python3 path and an absolute script path, both
+    # with no spaces in them. termux-usb appends the granted fd as one more
+    # argument when it actually execs this, which is exactly what
+    # fd_relay.py expects as argv[1] - so this calls fd_relay.py DIRECTLY,
+    # no intermediate shell wrapper (one less process fork+exec in the
+    # critical window between the popup being approved and the fd arriving;
+    # every bit of latency here eats into however long BROM mode stays up).
+    # fd_relay.py itself is intentionally tiny - all the real work was
+    # already done by the pre-warmed process above.
     #
     # Run it with our own watchdog timeout rather than waiting on it
     # forever: some Termux:API builds never return from this call if the
     # permission popup auto-dismisses instead of being explicitly
     # approved/denied.
-    termux-usb -r -e "bash $WRAPPER" "$DEV" &
+    termux-usb -r -e "$PYTHON3 $RELAY" "$DEV" &
     TERMUX_USB_PID=$!
 
     watch_elapsed=0
