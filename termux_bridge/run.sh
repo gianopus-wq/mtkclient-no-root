@@ -6,13 +6,30 @@
 #   ./termux_bridge/run.sh r boot boot.img
 #   ./termux_bridge/run.sh w boot patched_boot.img
 #
-# Run this FIRST, then do the physical connect sequence (see README.md) -
-# BROM/Preloader mode only lasts a few seconds, so the poll loop below must
-# already be running before you plug the cable in, not started after.
+# Architecture (see README.md "How it works" for the full why): a
+# pre-warmed python3 process is started FIRST, in the background, and does
+# all of mtkclient's heavy module importing before you even touch the
+# phone. Only once it signals readiness do we start polling for the
+# device and prompt you to do the physical connect sequence. When
+# termux-usb hands over a raw fd, a near-instant relay script passes it
+# straight to that already-warm process - so the time between "device
+# detected" and "first handshake byte sent" is milliseconds, not the
+# several seconds a cold Python start + full import tree would cost,
+# which is more than this phone's BROM window stays open for.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WRAPPER="$SCRIPT_DIR/run_mtk_wrapper.sh"
+PREWARM_LOG="$(mktemp "${TMPDIR:-/data/data/com.termux/files/usr/tmp}/mtk_prewarm.XXXXXX")"
+PREWARM_PID=""
+
+cleanup() {
+    if [ -n "$PREWARM_PID" ] && kill -0 "$PREWARM_PID" 2>/dev/null; then
+        kill "$PREWARM_PID" 2>/dev/null
+    fi
+    rm -f "$PREWARM_LOG"
+}
+trap cleanup EXIT INT TERM
 
 if [ "$#" -lt 1 ]; then
     echo "Usage: $0 <mtk.py command and args...>"
@@ -28,27 +45,49 @@ if ! command -v termux-usb >/dev/null 2>&1; then
     exit 1
 fi
 
-ARGS_FILE="$(mktemp "${TMPDIR:-/data/data/com.termux/files/usr/tmp}/mtk_args.XXXXXX")"
-trap 'rm -f "$ARGS_FILE"' EXIT
-printf '%s\n' "$@" > "$ARGS_FILE"
-export MTK_ARGS_FILE="$ARGS_FILE"
-
-TIMEOUT_SECONDS="${MTK_BRIDGE_TIMEOUT:-25}"
-
 echo "=============================================================="
 echo " mtkclient no-root Termux bridge"
 echo "=============================================================="
 echo "Command to run once the device is detected: mtk.py $*"
 echo
-echo "Now, in this order:"
+echo "Pre-warming Python (importing mtkclient) before touching the phone..."
+
+python3 "$SCRIPT_DIR/prewarm_runner.py" "$@" > "$PREWARM_LOG" 2>&1 &
+PREWARM_PID=$!
+
+READY_TIMEOUT="${MTK_BRIDGE_PREWARM_TIMEOUT:-30}"
+elapsed=0
+ready=0
+while [ "$elapsed" -lt "$READY_TIMEOUT" ]; do
+    if grep -q "\[prewarm\] ready" "$PREWARM_LOG" 2>/dev/null; then
+        ready=1
+        break
+    fi
+    if ! kill -0 "$PREWARM_PID" 2>/dev/null; then
+        echo "Pre-warm process exited early - something failed during import/setup:"
+        cat "$PREWARM_LOG"
+        exit 1
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+done
+
+if [ "$ready" -ne 1 ]; then
+    echo "Pre-warm process never signaled ready within ${READY_TIMEOUT}s. Output so far:"
+    cat "$PREWARM_LOG"
+    exit 1
+fi
+
+echo "Ready. Now, in this order:"
 echo "  1. Power OFF the target phone completely."
 echo "  2. Hold BOTH volume-up and volume-down."
 echo "  3. Connect the USB cable while still holding them."
 echo "  4. Keep holding for a couple seconds after connecting."
 echo "  (OTG adapter, if needed, goes on THIS phone, not the target.)"
 echo
-echo "Polling for the device (timeout ${TIMEOUT_SECONDS}s)..."
+echo "Polling for the device (timeout ${MTK_BRIDGE_TIMEOUT:-25}s)..."
 
+TIMEOUT_SECONDS="${MTK_BRIDGE_TIMEOUT:-25}"
 elapsed=0
 DEV=""
 while [ "$elapsed" -lt "$TIMEOUT_SECONDS" ]; do
@@ -77,5 +116,14 @@ echo "Device detected at: $DEV"
 echo "A permission popup should appear now - approve it within ~3 seconds."
 # Device path goes LAST, after -e <command>. The command string is split on
 # whitespace (not shell-interpreted), so it must be exactly two words:
-# "bash" and an absolute path with no spaces in it.
+# "bash" and an absolute path with no spaces in it. The relay this invokes
+# is intentionally tiny (see run_mtk_wrapper.sh) - all the real work was
+# already done by the pre-warmed process above.
 termux-usb -r -e "bash $WRAPPER" "$DEV"
+
+# The pre-warmed process receives the fd via the relay and runs the actual
+# mtk.py command from here - wait for it and surface its output/exit code.
+wait "$PREWARM_PID"
+RC=$?
+cat "$PREWARM_LOG"
+exit "$RC"

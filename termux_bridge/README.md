@@ -66,21 +66,40 @@ no risk), you can run any other `mtk.py` command the same way, e.g.:
 
 ## How it works
 
+This device's BROM/Preloader USB mode only stays enumerated for a few
+seconds. The first version of this bridge cold-started `python3 mtk.py`
+*after* the device was already detected, which meant importing mtkclient's
+entire module tree (crypto, `Exploit/*`, `Hardware/*`, DA loaders...) was
+competing with that window and usually lost - confirmed on real hardware,
+not just suspected. The fix is to do all of that heavy importing *before*
+the device is even connected, in a background process that's already
+warm and waiting by the time a fd needs handing over:
+
 ```
 termux_bridge/run.sh
-  -> polls `termux-usb -l` in a loop (whole-second sleep, NOT sub-second -
-     Termux's shell doesn't reliably support `sleep 0.1`) until a device
-     path appears or ~25s elapses
+  -> launches termux_bridge/prewarm_runner.py in the background FIRST,
+     before touching the phone at all - it imports mtk.py (and therefore
+     all of mtkclient) immediately, opens a Unix domain socket, and
+     prints "[prewarm] ready" once listening
+  -> waits for that "ready" line (whole-second polling - Termux's shell
+     doesn't reliably support `sleep 0.1`), THEN tells you to do the
+     physical connect, THEN polls `termux-usb -l` for a device path
   -> termux-usb -r -e "bash <absolute-path>/run_mtk_wrapper.sh" "$DEV"
        (device path LAST, after -e <command> - putting it earlier gives
-       "termux-usb: too many arguments")
-       (the command string is split on whitespace by termux-usb's own
-       callback binary, NOT run through a shell - so it must be exactly
-       "bash" + one absolute path with no spaces, no quoting tricks, no
-       inline env vars)
+       "termux-usb: too many arguments"; the command string is split on
+       whitespace by termux-usb's own callback binary, NOT run through a
+       shell - so it must be exactly "bash" + one absolute path, no
+       quoting tricks, no inline env vars)
 termux_bridge/run_mtk_wrapper.sh   (receives the USB fd as $1)
-  -> exports MTK_TERMUX_USB_FD=$1, PYTHONPATH=<repo root>
-  -> exec python3 mtk.py <your command, read from a temp file run.sh wrote>
+  -> near-instant: just execs fd_relay.py "$1", nothing heavier
+termux_bridge/fd_relay.py
+  -> connects to the pre-warmed process's Unix socket and hands the fd
+     across via socket.send_fds() (stdlib SCM_RIGHTS) - imports almost
+     nothing itself, so this step costs milliseconds
+termux_bridge/prewarm_runner.py   (already running, already warm)
+  -> receives the fd via socket.recv_fds(), sets MTK_TERMUX_USB_FD, and
+     immediately calls mtk.py's own main() in-process - Port()/handshake()
+     get reached in milliseconds instead of several seconds
 mtkclient/Library/Port.py
   -> sees MTK_TERMUX_USB_FD set, constructs TermuxUsbClass(fd=...) instead
      of the normal UsbClass (upstream's pyusb-based backend)
@@ -101,6 +120,15 @@ desktop Linux). `libusb_wrap_sys_device()` (libusb >= 1.0.23) is the one
 libusb entry point built to consume an already-open fd instead of opening
 the device itself, which is exactly what this situation needs.
 
+**One upstream behavior worth knowing, not a bug in this bridge:**
+`Port.handshake()` retries forever with no timeout if the handshake byte
+exchange doesn't get a valid echo back - that's how `mtk.py` is written
+upstream, not something this bridge changed. If BROM mode is lost mid-attempt
+(buttons released too early, device rebooted) you'll see it repeat a "Hint:
+power off the phone..." message indefinitely rather than fail fast - Ctrl+C
+and re-run `run.sh` is the correct response, same as it would be on desktop
+Linux mtkclient.
+
 ## What's been verified vs. what hasn't
 
 Verified in a non-Android sandbox against a real `libusb-1.0.so.0` (1.0.27):
@@ -111,11 +139,23 @@ crashes) when called with invalid/non-USB file descriptors. The full
 `libusb_wrap_sys_device` -> clean failure handling) was exercised end-to-end
 this way too.
 
-**Not yet verified** (no Termux runtime or MTK device available in that
-sandbox): the actual `libusb_claim_interface` / `libusb_bulk_transfer` calls
-against a real wrapped device, and the `termux-usb` shell integration itself.
-**Test with `printgpt` first** (read-only, reads the GPT partition table, no
-writes) before anything else, exactly as recommended below.
+Also verified, by actually running `termux_bridge/run.sh` with a stand-in
+`termux-usb` shell stub and stand-in pyusb/pyserial/pycryptodome(x)/colorama
+packages (real device access unavailable in that sandbox, so this can't
+replace a real-device test, but it does exercise every other moving part):
+`prewarm_runner.py` importing cleanly and signaling readiness, `run.sh`'s
+readiness-wait and device-poll loops, the whole-process `termux-usb -r -e`
+hand-off, `fd_relay.py` connecting and sending the fd over the Unix socket,
+and `prewarm_runner.py` receiving it and immediately invoking `mtk.main()`
+in-process - end to end, in milliseconds. Also separately confirmed on
+*real* hardware (first run of the bridge, before this pre-warming rework):
+the device enumerates, `termux-usb` hands over a working fd, and the whole
+import chain now completes without error.
+
+**Not yet verified**: `libusb_claim_interface` / `libusb_bulk_transfer`
+against a real wrapped device succeeding (i.e. an actual successful
+handshake + `printgpt` read) - that first real pass is what this
+pre-warming rework is aimed at making possible within the BROM window.
 
 ## Cautions (carried forward - read before doing anything beyond `printgpt`)
 
