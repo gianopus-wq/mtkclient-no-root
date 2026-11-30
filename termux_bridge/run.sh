@@ -135,6 +135,7 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
         continue
     fi
 
+    echo "[timing] device detected at $(( $(date +%s%N) / 1000000 ))ms: $DEV"
     echo "Device detected at: $DEV - requesting permission now..."
     # Device path goes LAST, after -e <command>. The command string is split
     # on whitespace (not shell-interpreted, no $VARs), so it must be exactly
@@ -152,6 +153,7 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     # forever: some Termux:API builds never return from this call if the
     # permission popup auto-dismisses instead of being explicitly
     # approved/denied.
+    echo "[timing] requesting permission at $(( $(date +%s%N) / 1000000 ))ms"
     termux-usb -r -e "$PYTHON3 $RELAY" "$DEV" &
     TERMUX_USB_PID=$!
 

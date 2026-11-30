@@ -26,6 +26,7 @@ import os
 import socket
 import sys
 import tempfile
+import time
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, REPO_ROOT)
@@ -79,6 +80,11 @@ def main():
 
     usb_fd = fds[0]
     os.environ["MTK_TERMUX_USB_FD"] = str(usb_fd)
+    # Diagnostic: compare against run.sh's "[timing] device detected at
+    # ...ms" / "[timing] requesting permission at ...ms" lines to see how
+    # much of BROM's measured ~2.6s window (see measure_brom_window.sh) the
+    # popup round trip (render + physical tap) is actually eating.
+    print(f"[timing] fd received at {int(time.time() * 1000)}ms", flush=True)
     print(f"[prewarm] got USB fd {usb_fd} - running: mtk.py {' '.join(cmd_args)}", flush=True)
 
     sys.argv = ["mtk.py"] + cmd_args
