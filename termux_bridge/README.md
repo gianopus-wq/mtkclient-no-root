@@ -16,19 +16,25 @@ flashing/exploit logic - see "How it works" below.
 
 ```bash
 pkg install python termux-api libusb
-pip install pycryptodome pycryptodomex pyserial colorama
+pip install pyusb pycryptodome pycryptodomex pyserial colorama
 ```
 
 Also install the **Termux:API app** itself from F-Droid or the Play Store
 (the `termux-api` package above is only the command-line half of it - both
 are required for `termux-usb` to work).
 
-Notably **not required**: `pyusb`, `unicorn`, `capstone`, `keystone-engine`,
-`shiboken6`/`pyside6` (GUI only), `mfusepy` (FUSE-mount command only). This
-bridge talks to libusb directly via `ctypes` instead of through pyusb, so
-pyusb's own libusb backend/wheel issues on Termux never come up. The other
-packages are only needed by code paths this bridge doesn't exercise (the GUI,
-disassembly tooling, FUSE mount).
+**`pyusb` is required even though this bridge never uses it to talk to the
+device.** `Port.py` (and a few of the `Exploit/kamakiri*.py` modules) import
+`Connection/usblib.py` unconditionally at module load time - before Port.py
+ever gets a chance to pick this bridge's backend - and `usblib.py` does
+`import usb.core` at its own top level. So the import has to succeed even
+though `UsbClass` itself is never instantiated in Termux mode. It's a pure-Python
+package with no compiled extension, so it installs via `pip` with no fuss
+regardless.
+
+Not required: `unicorn`, `capstone`, `keystone-engine` (disassembly tooling,
+not imported by the core flashing/exploit path), `shiboken6`/`pyside6` (GUI
+only), `mfusepy` (FUSE-mount command only).
 
 ## Usage
 
