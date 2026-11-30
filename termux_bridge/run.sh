@@ -124,19 +124,6 @@ POPUP_TIMEOUT="${MTK_BRIDGE_POPUP_TIMEOUT:-15}"
 echo "Polling for the device (timeout ${MTK_BRIDGE_TIMEOUT:-25}s)..."
 
 GOT_FD=0
-PREV_DEV=""
-# Debounce: real-device testing showed the device path incrementing on
-# almost every attempt (002/042 -> 044 -> 045 -> 046...), and a timing
-# comparison showed a run that still failed instantly even though under
-# 2s had elapsed - well inside the ~2.6s window measure_brom_window.sh
-# recorded. That rules out "too slow" as the sole explanation: the path
-# we grabbed permission for was most likely already stale by grant time,
-# because BROM mode commonly auto-transitions to Preloader mode shortly
-# after being opened, which drops the old USB device object and brings
-# up a new one - no amount of retrying the old fd can recover from that.
-# Only fire the permission request once the SAME path has been seen on
-# two consecutive polls, to skip past a transient enumeration that's
-# about to disappear and land on whichever one is actually stable.
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     # termux-usb -l prints a JSON-ish array, e.g. ["/dev/bus/usb/002/032"].
     # Strip brackets/quotes and take the first entry if several are listed.
@@ -145,16 +132,10 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     RAW="$(termux-usb -l 2>/dev/null)"
     DEV="$(printf '%s' "$RAW" | tr -d '[]"' | cut -d',' -f1)"
     if [ -z "$DEV" ]; then
-        PREV_DEV=""
-        continue
-    fi
-    if [ "$DEV" != "$PREV_DEV" ]; then
-        echo "[timing] saw device at $(( $(date +%s%N) / 1000000 ))ms: $DEV (waiting for it to be stable)"
-        PREV_DEV="$DEV"
         continue
     fi
 
-    echo "[timing] device detected (stable) at $(( $(date +%s%N) / 1000000 ))ms: $DEV"
+    echo "[timing] device detected at $(( $(date +%s%N) / 1000000 ))ms: $DEV"
     echo "Device detected at: $DEV - requesting permission now..."
     # Device path goes LAST, after -e <command>. The command string is split
     # on whitespace (not shell-interpreted, no $VARs), so it must be exactly
@@ -196,11 +177,6 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     fi
     echo "termux-usb -r -e failed (exit $RC) - device likely dropped out of BROM"
     echo "mode already. Keep holding both volume buttons - retrying..."
-    # Force re-debounce on the next loop iteration rather than immediately
-    # re-firing on the same path that just failed - if it's genuinely
-    # stale/gone, requiring it to disappear and reappear fresh (or a new
-    # path to show up and stabilize) is safer than hammering a dead one.
-    PREV_DEV=""
 done
 
 if [ "$GOT_FD" -ne 1 ]; then
