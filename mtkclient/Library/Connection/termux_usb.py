@@ -315,8 +315,30 @@ class TermuxUsbClass(DeviceClass):
 
     # -- connection lifecycle -------------------------------------------------
     def connect(self, ep_in=-1, ep_out=-1):
+        # IMPORTANT: unlike the real UsbClass (pyusb/root), which can freely
+        # re-open /dev/bus/usb/BBB/DDD as many times as it likes, we only
+        # ever get ONE fd for the whole script run - termux-usb's permission
+        # grant is a one-shot handoff, and there is no mechanism here to ask
+        # it for a second fd mid-process. mtkclient's own retry logic (e.g.
+        # Port.wait_for_device) calls connect() again every time it starts a
+        # new handshake phase (BROM -> Preloader, a retry after a failed
+        # handshake, etc.) even though the device was never actually
+        # unplugged - on real USB that's a harmless no-op reopen. Here it is
+        # NOT harmless: libusb_wrap_sys_device() hands libusb ownership of
+        # the fd, and libusb_close() on that handle closes the underlying OS
+        # descriptor along with it. A naive "close() then re-wrap the same
+        # fd" on a second connect() call therefore destroys our only fd and
+        # makes every subsequent attempt fail with "fd not valid" - not
+        # because the device went away, but because WE closed it.
+        #
+        # So: once we're already connected, treat connect() as a no-op
+        # success rather than tearing anything down. If the device really
+        # has disappeared, that will surface as I/O errors on the next
+        # bulk/control transfer (usbread/usbwrite/ctrl_transfer), which
+        # mtkclient's handshake/retry loops already handle - exactly as it
+        # would if a transfer failed mid-stream on any other backend.
         if self.connected:
-            self.close()
+            return True
 
         # Must be set BEFORE libusb_init(), on a NULL context, to apply as
         # the default for the context init() is about to create - this is

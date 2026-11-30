@@ -102,61 +102,76 @@ echo "  (OTG adapter, if needed, goes on THIS phone, not the target.)"
 echo
 echo "Polling for the device (timeout ${MTK_BRIDGE_TIMEOUT:-25}s)..."
 
-TIMEOUT_SECONDS="${MTK_BRIDGE_TIMEOUT:-25}"
-elapsed=0
-DEV=""
-while [ "$elapsed" -lt "$TIMEOUT_SECONDS" ]; do
+# The detect -> request handoff below is a loop, not a single shot: this
+# device's BROM window has been observed dropping out again within a
+# fraction of a second of being detected (termux-usb -r -e then fails with
+# "No such device."), likely because the volume buttons were released
+# shortly after connecting rather than held continuously - MTK chips
+# commonly resume booting the instant the button combo is released, which
+# drops them off USB almost immediately. Keep holding both volume buttons
+# the whole time this is polling/requesting, not just briefly after
+# connecting. The loop also protects against a genuine one-off flicker:
+# one failed request doesn't end the whole attempt, as long as the overall
+# timeout budget below hasn't elapsed.
+DEADLINE=$(( $(date +%s) + "${MTK_BRIDGE_TIMEOUT:-25}" ))
+POPUP_TIMEOUT="${MTK_BRIDGE_POPUP_TIMEOUT:-15}"
+echo "Polling for the device (timeout ${MTK_BRIDGE_TIMEOUT:-25}s)..."
+
+GOT_FD=0
+while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     # termux-usb -l prints a JSON-ish array, e.g. ["/dev/bus/usb/002/032"].
     # Strip brackets/quotes and take the first entry if several are listed.
+    # Deliberately no sleep in this inner loop - every bit of delay here is
+    # delay between the device appearing and us requesting it.
     RAW="$(termux-usb -l 2>/dev/null)"
-    CANDIDATE="$(printf '%s' "$RAW" | tr -d '[]"' | cut -d',' -f1)"
-    if [ -n "$CANDIDATE" ]; then
-        DEV="$CANDIDATE"
+    DEV="$(printf '%s' "$RAW" | tr -d '[]"' | cut -d',' -f1)"
+    if [ -z "$DEV" ]; then
+        continue
+    fi
+
+    echo "Device detected at: $DEV - requesting permission now..."
+    # Device path goes LAST, after -e <command>. The command string is split
+    # on whitespace (not shell-interpreted), so it must be exactly two
+    # words: "bash" and an absolute path with no spaces in it. The relay
+    # this invokes is intentionally tiny (see run_mtk_wrapper.sh) - all the
+    # real work was already done by the pre-warmed process above.
+    #
+    # Run it with our own watchdog timeout rather than waiting on it
+    # forever: some Termux:API builds never return from this call if the
+    # permission popup auto-dismisses instead of being explicitly
+    # approved/denied.
+    termux-usb -r -e "bash $WRAPPER" "$DEV" &
+    TERMUX_USB_PID=$!
+
+    watch_elapsed=0
+    while kill -0 "$TERMUX_USB_PID" 2>/dev/null; do
+        if [ "$watch_elapsed" -ge "$POPUP_TIMEOUT" ]; then
+            echo "termux-usb hasn't returned after ${POPUP_TIMEOUT}s - killing it and retrying."
+            kill "$TERMUX_USB_PID" 2>/dev/null
+            break
+        fi
+        sleep 1
+        watch_elapsed=$((watch_elapsed + 1))
+    done
+    wait "$TERMUX_USB_PID" 2>/dev/null
+    RC=$?
+    TERMUX_USB_PID=""
+
+    if [ "$RC" -eq 0 ]; then
+        GOT_FD=1
         break
     fi
-    sleep 1
-    elapsed=$((elapsed + 1))
+    echo "termux-usb -r -e failed (exit $RC) - device likely dropped out of BROM"
+    echo "mode already. Keep holding both volume buttons - retrying..."
 done
 
-if [ -z "$DEV" ]; then
+if [ "$GOT_FD" -ne 1 ]; then
     echo
-    echo "Timed out waiting for a device."
-    echo "The BROM/Preloader window only lasts a few seconds - if the popup"
-    echo "didn't appear in time, just re-run this script and try the connect"
-    echo "sequence again; nothing here needs to be reset between attempts."
+    echo "Gave up after ${MTK_BRIDGE_TIMEOUT:-25}s without a successful handoff."
+    echo "Keep both volume buttons held continuously (not just briefly after"
+    echo "connecting) through the whole poll/request cycle, then re-run this script."
     exit 1
 fi
-
-echo "Device detected at: $DEV"
-echo "A permission popup should appear now - approve it within ~3 seconds."
-# Device path goes LAST, after -e <command>. The command string is split on
-# whitespace (not shell-interpreted), so it must be exactly two words:
-# "bash" and an absolute path with no spaces in it. The relay this invokes
-# is intentionally tiny (see run_mtk_wrapper.sh) - all the real work was
-# already done by the pre-warmed process above.
-#
-# Run it with our own watchdog timeout rather than waiting on it forever:
-# some Termux:API builds never return from this call if the permission
-# popup auto-dismisses (e.g. because BROM mode disappeared while it was
-# still on screen) instead of being explicitly approved/denied.
-termux-usb -r -e "bash $WRAPPER" "$DEV" &
-TERMUX_USB_PID=$!
-
-POPUP_TIMEOUT="${MTK_BRIDGE_POPUP_TIMEOUT:-15}"
-elapsed=0
-while kill -0 "$TERMUX_USB_PID" 2>/dev/null; do
-    if [ "$elapsed" -ge "$POPUP_TIMEOUT" ]; then
-        echo
-        echo "termux-usb hasn't returned after ${POPUP_TIMEOUT}s - the permission"
-        echo "popup most likely closed/timed out without being approved in time."
-        echo "Giving up on this attempt; re-run $0 and try to be quicker to tap Allow."
-        exit 1
-    fi
-    sleep 1
-    elapsed=$((elapsed + 1))
-done
-wait "$TERMUX_USB_PID"
-TERMUX_USB_PID=""
 
 # The pre-warmed process receives the fd via the relay and runs the actual
 # mtk.py command from here - wait for it; cleanup() above shows its output.

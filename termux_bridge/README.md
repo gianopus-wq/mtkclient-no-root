@@ -152,10 +152,37 @@ in-process - end to end, in milliseconds. Also separately confirmed on
 the device enumerates, `termux-usb` hands over a working fd, and the whole
 import chain now completes without error.
 
-**Not yet verified**: `libusb_claim_interface` / `libusb_bulk_transfer`
-against a real wrapped device succeeding (i.e. an actual successful
-handshake + `printgpt` read) - that first real pass is what this
-pre-warming rework is aimed at making possible within the BROM window.
+**Confirmed on real hardware** (MT8163V): the full fd handoff -
+`termux-usb` permission popup approved, `fd_relay.py` passing the fd to
+the pre-warmed process, `libusb_wrap_sys_device` wrapping it,
+`libusb_claim_interface`/the config-descriptor walk succeeding - all work
+end-to-end. The device enumerates correctly as `VID=0e8d PID=1299` (a
+genuine MediaTek BROM/Preloader ID) and mtkclient's BROM handshake
+succeeds. This is the furthest the bridge has gotten so far.
+
+What that same run also surfaced, and what was fixed as a result: once
+mtkclient moves past the initial BROM handshake into Preloader
+initialization, it calls `Port.wait_for_device()`/`connect()` again as
+part of its own retry logic - harmless on the real (root) USB backend,
+where re-opening `/dev/bus/usb/BBB/DDD` is always possible, but fatal
+here: this backend only ever gets **one** fd for the whole script run
+(termux-usb's permission grant is a one-shot handoff), and the old
+`connect()` unconditionally closed and re-wrapped it on every call.
+`libusb_close()` on a `libusb_wrap_sys_device`-created handle also closes
+the underlying OS fd, so that second `connect()` destroyed the only fd
+we had, and every attempt after that failed with "fd not valid" - not
+because the device had gone anywhere, but because the bridge had just
+closed its own only handle to it. Fixed by making `connect()` a no-op
+success once already connected, instead of tearing down and re-wrapping;
+a transfer against a device that's genuinely gone will now surface as an
+ordinary I/O error on the next read/write, which mtkclient's existing
+retry loops already handle. Not yet re-tested on real hardware since this
+fix - that's the next thing to try.
+
+**Still not fully verified**: a complete `printgpt` run (bulk-transfer
+exploit chain through to a printed GPT dump) succeeding end-to-end on
+real hardware. The fd-handoff and BROM-handshake layers are now proven;
+this is what's left.
 
 ## Cautions (carried forward - read before doing anything beyond `printgpt`)
 
