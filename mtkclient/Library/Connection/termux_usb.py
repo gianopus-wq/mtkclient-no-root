@@ -55,6 +55,18 @@ LIBUSB_ERROR_TIMEOUT = -7
 LIBUSB_ERROR_NO_DEVICE = -4
 LIBUSB_ERROR_NOT_SUPPORTED = -12
 
+# enum libusb_option (libusb.h). NO_DEVICE_DISCOVERY tells libusb's Linux
+# backend not to probe /dev/bus/usb / udev for the device list at init time.
+# On Android that probing fails outright (Termux has no permission for it)
+# even though libusb_wrap_sys_device() never needs it - we already have the
+# one fd we care about, handed to us directly by termux-usb. Without this,
+# libusb_init() itself fails with LIBUSB_ERROR_IO before we ever get to
+# wrap_sys_device. This is libusb's own documented fix for exactly this
+# situation (see libusb.h's comment on LIBUSB_OPTION_NO_DEVICE_DISCOVERY and
+# its "Android" usage note); confirmed via real on-device testing that
+# libusb_init() fails here without it.
+LIBUSB_OPTION_NO_DEVICE_DISCOVERY = 2
+
 LIBUSB_ENDPOINT_IN = 0x80
 LIBUSB_ENDPOINT_OUT = 0x00
 LIBUSB_TRANSFER_TYPE_MASK = 0x03
@@ -190,6 +202,14 @@ _LIB.libusb_init.restype = ctypes.c_int
 _LIB.libusb_exit.argtypes = [ctypes.c_void_p]
 _LIB.libusb_exit.restype = None
 
+# libusb_set_option is technically variadic (some options take an extra
+# arg), but NO_DEVICE_DISCOVERY takes none - this is the same ctypes
+# calling convention Connection/usblib.py already uses elsewhere in this
+# codebase for a different libusb_set_option call (Windows UsbDk), so it's
+# a precedented pattern here, not a new risk.
+_LIB.libusb_set_option.argtypes = [ctypes.c_void_p, ctypes.c_int]
+_LIB.libusb_set_option.restype = ctypes.c_int
+
 _LIB.libusb_wrap_sys_device.argtypes = [
     ctypes.c_void_p, ctypes.c_ssize_t, ctypes.POINTER(ctypes.c_void_p)
 ]
@@ -297,6 +317,19 @@ class TermuxUsbClass(DeviceClass):
     def connect(self, ep_in=-1, ep_out=-1):
         if self.connected:
             self.close()
+
+        # Must be set BEFORE libusb_init(), on a NULL context, to apply as
+        # the default for the context init() is about to create - this is
+        # libusb's own documented Android usage pattern (see the constant's
+        # definition above for why). Calling it with our own ctx afterward
+        # would be too late: the Linux backend's device-discovery probing
+        # (what fails on Android) happens as part of init itself.
+        rc = _LIB.libusb_set_option(None, LIBUSB_OPTION_NO_DEVICE_DISCOVERY)
+        if rc != LIBUSB_SUCCESS:
+            self.warning(
+                f"libusb_set_option(NO_DEVICE_DISCOVERY) failed ({rc}) - "
+                "continuing anyway, but libusb_init may now fail on Android."
+            )
 
         rc = _LIB.libusb_init(ctypes.byref(self.ctx))
         if rc != LIBUSB_SUCCESS:
