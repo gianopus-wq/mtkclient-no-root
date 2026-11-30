@@ -9,7 +9,14 @@ from binascii import hexlify
 from struct import pack
 from mtkclient.Library.gui_utils import LogBase, logsetup
 from mtkclient.Library.Connection.usblib import UsbClass
-from mtkclient.Library.Connection.seriallib import SerialClass
+# NOTE: SerialClass is imported lazily below, only when a serial port is
+# actually requested - not here at module load. pyserial's own
+# serial.tools.list_ports_posix refuses to import at all on Android/Termux
+# (its platform-detection table doesn't recognize Termux's sys.platform/
+# os.name signature, even though plain serial read/write works fine there).
+# This bridge never uses the serial fallback path, so deferring the import
+# to the point of use sidesteps that break entirely without touching
+# pyserial or losing the serial path for anyone who isn't on Termux.
 
 
 class Port(metaclass=LogBase):
@@ -42,6 +49,7 @@ class Port(metaclass=LogBase):
             self.cdc = TermuxUsbClass(fd=int(termux_fd), loglevel=loglevel,
                                        interface=forced_interface, portconfig=portconfig, devclass=10)
         elif serialportname is not None and serialportname != "":
+            from mtkclient.Library.Connection.seriallib import SerialClass
             self.cdc = SerialClass(portconfig=portconfig, loglevel=loglevel, devclass=10)
             self.cdc.setportname(serialportname)
         else:
