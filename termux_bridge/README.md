@@ -219,9 +219,29 @@ bits and line-coding structure exactly. Verified in the sandbox that the
 bmRequestType/bRequest/wValue/data length sent for both calls match
 upstream byte-for-byte. Not yet re-tested on real hardware since this fix.
 
+Two further real-hardware runs (after the direct fd_relay.py invocation
+change) went back to `libusb_wrap_sys_device` failing on the **very
+first** attempt - fd delivered fine (popup approved, `[prewarm] got USB
+fd N`), but never once wrappable, unlike the earlier run that wrapped
+successfully first try. Since the only difference between those runs was
+timing/luck (same procedure each time), this looks like a brief
+settling-time race rather than anything systematically wrong: the kernel
+may not have fully finished the device open/enumeration at the exact
+instant the fd reaches us. Mitigated by retrying `libusb_wrap_sys_device`
+itself up to 5 times (200ms apart, same fd, same already-initialized
+libusb context - no new fd requested, nothing torn down between
+attempts) before giving up. Verified in the sandbox both ways: recovers
+cleanly when a scripted wrap succeeds on a later attempt, and still fails
+cleanly (exactly 5 attempts, no infinite loop) when a fd is genuinely
+dead. This is a mitigation for a race, not a guaranteed fix - if BROM
+drops out for longer than ~1 second after popup approval, no amount of
+retrying a dead fd will help, and the physical procedure (continuous
+button hold, fast tap on the popup) still matters most. Not yet
+re-tested on real hardware since this change.
+
 **Still not fully verified**: a complete `printgpt` run (bulk-transfer
 exploit chain through to a printed GPT dump) succeeding end-to-end on
-real hardware. The fd-handoff, BROM-handshake, and now line-coding setup
+real hardware. The fd-handoff, BROM-handshake, and line-coding setup
 layers are all addressed; this is what's left.
 
 ## Cautions (carried forward - read before doing anything beyond `printgpt`)

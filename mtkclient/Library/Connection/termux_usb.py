@@ -44,6 +44,7 @@ import ctypes
 import ctypes.util
 import logging
 import os
+import time
 
 from mtkclient.Library.Connection.devicehandler import DeviceClass
 
@@ -389,7 +390,27 @@ class TermuxUsbClass(DeviceClass):
             raise LibusbError(rc, "libusb_init")
         self._ctx_inited = True
 
-        rc = _LIB.libusb_wrap_sys_device(self.ctx, ctypes.c_ssize_t(self.fd), ctypes.byref(self.handle))
+        # Real-device testing showed wrap_sys_device sometimes failing on the
+        # very first attempt even though termux-usb delivered a genuine fd
+        # (popup approved, fd received) - possibly the kernel/USB stack not
+        # having fully finished settling the device at the exact instant we
+        # try to claim it. A handful of quick retries on the SAME fd and the
+        # SAME already-initialized context (no need to reinit libusb for
+        # this - only the wrap call itself is retried) costs almost nothing
+        # if the fd is genuinely dead, and might bridge a brief settling-time
+        # race if it isn't. This is NOT a substitute for a fresh fd - if the
+        # device has truly disappeared, every one of these will fail exactly
+        # like the first, and connect() returns False as before.
+        rc = LIBUSB_SUCCESS - 1  # any non-zero sentinel to enter the loop
+        wrap_attempts = 5
+        for attempt in range(wrap_attempts):
+            rc = _LIB.libusb_wrap_sys_device(self.ctx, ctypes.c_ssize_t(self.fd), ctypes.byref(self.handle))
+            if rc == LIBUSB_SUCCESS:
+                if attempt > 0:
+                    self.info(f"libusb_wrap_sys_device succeeded on retry {attempt + 1}/{wrap_attempts}")
+                break
+            if attempt < wrap_attempts - 1:
+                time.sleep(0.2)
         if rc != LIBUSB_SUCCESS:
             self.error(
                 "libusb_wrap_sys_device failed - fd not valid/claimable. "
