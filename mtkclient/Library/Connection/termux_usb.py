@@ -402,13 +402,23 @@ class TermuxUsbClass(DeviceClass):
         # device has truly disappeared, every one of these will fail exactly
         # like the first, and connect() returns False as before.
         rc = LIBUSB_SUCCESS - 1  # any non-zero sentinel to enter the loop
-        wrap_attempts = 5
+        # Widened from 5x200ms (1s total) after real-device testing showed
+        # even that was sometimes not enough margin - this device's BROM USB
+        # window is evidently tighter/more variable than first assumed.
+        # 25x200ms = 5s total still costs nothing if the fd is genuinely
+        # dead (every attempt just fails fast and we move on), and gives a
+        # real settling-time race much more room to resolve itself.
+        wrap_attempts = 25
         for attempt in range(wrap_attempts):
             rc = _LIB.libusb_wrap_sys_device(self.ctx, ctypes.c_ssize_t(self.fd), ctypes.byref(self.handle))
             if rc == LIBUSB_SUCCESS:
                 if attempt > 0:
                     self.info(f"libusb_wrap_sys_device succeeded on retry {attempt + 1}/{wrap_attempts}")
                 break
+            self.debug(
+                f"libusb_wrap_sys_device attempt {attempt + 1}/{wrap_attempts} failed: "
+                f"rc={rc} ({_LIB.libusb_strerror(rc).decode(errors='replace')})"
+            )
             if attempt < wrap_attempts - 1:
                 time.sleep(0.2)
         if rc != LIBUSB_SUCCESS:
@@ -717,7 +727,7 @@ class TermuxUsbClass(DeviceClass):
             self.ctrl_transfer(bm_request_type, self._CDC_SET_LINE_CODING,
                                 w_value=0, w_index=w_index, data_or_w_length=linecode)
         except Exception as e:
-            self.debug(f"set_line_coding failed (continuing): {e}")
+            self._log_cdc_failure(f"set_line_coding failed (continuing): {e}")
 
     def setcontrollinestate(self, rts=None, dtr=None, is_ftdi=False):
         # Same story as set_line_coding() above - a real SET_CONTROL_LINE_STATE
@@ -737,7 +747,32 @@ class TermuxUsbClass(DeviceClass):
             self.ctrl_transfer(bm_request_type, b_request, w_value=ctrlstate,
                                 w_index=w_index, data_or_w_length=0)
         except Exception as e:
-            self.debug(f"setcontrollinestate failed (continuing): {e}")
+            self._log_cdc_failure(f"setcontrollinestate failed (continuing): {e}")
+
+    # Port.py's run_handshake() calls set_line_coding()/setcontrollinestate()
+    # on EVERY single handshake attempt - that can be up to ~5000 times
+    # across mtk_preloader.py's retry loop (1000 outer tries x 5 inner
+    # attempts each). A real, persistent CDC control-transfer failure is
+    # exactly the kind of bug that's easy to miss because self.debug(...) is
+    # invisible without --debugmode, but logging every single failure at
+    # self.info/.warning would flood the terminal into uselessness long
+    # before anyone could read it. Compromise: surface the first few
+    # failures loudly (enough to diagnose), then drop back to silent debug
+    # logging for the rest of the run.
+    _cdc_failure_log_budget = 3
+
+    def _log_cdc_failure(self, message):
+        if self._cdc_failure_log_budget > 0:
+            self._cdc_failure_log_budget -= 1
+            self.warning(message)
+            if self._cdc_failure_log_budget == 0:
+                self.warning(
+                    "(further set_line_coding/setcontrollinestate failures "
+                    "this run will be logged quietly - rerun with "
+                    "--debugmode to see all of them)"
+                )
+        else:
+            self.debug(message)
 
     class DeviceClass:
         vid = 0
