@@ -1,0 +1,145 @@
+# No-root Termux bridge for mtkclient
+
+Lets `bkerler/mtkclient` talk to a MediaTek device's BROM/Preloader USB mode
+from an **unrooted** Android phone running Termux, to work on a *different*
+Android phone (the MTK target - here an **MT8163V**). The host phone (running
+Termux) needs no root. The target phone is the one being unlocked/rooted.
+
+This replaces an earlier attempt that patched a broken third-party fork
+(`sameenataj427-collab/MTKClient-NoRoot-Termux`) piecemeal; that fork had a
+corrupted `mtk_class.py` and missing `Library/Exploit/` files baked into the
+published repo itself. This bridge instead sits entirely on top of the real,
+clean, actively-maintained upstream project with no changes to its
+flashing/exploit logic - see "How it works" below.
+
+## Requirements (on the Termux host phone)
+
+```bash
+pkg install python termux-api libusb
+pip install pycryptodome pycryptodomex pyserial colorama
+```
+
+Also install the **Termux:API app** itself from F-Droid or the Play Store
+(the `termux-api` package above is only the command-line half of it - both
+are required for `termux-usb` to work).
+
+Notably **not required**: `pyusb`, `unicorn`, `capstone`, `keystone-engine`,
+`shiboken6`/`pyside6` (GUI only), `mfusepy` (FUSE-mount command only). This
+bridge talks to libusb directly via `ctypes` instead of through pyusb, so
+pyusb's own libusb backend/wheel issues on Termux never come up. The other
+packages are only needed by code paths this bridge doesn't exercise (the GUI,
+disassembly tooling, FUSE mount).
+
+## Usage
+
+```bash
+cd ~/mtkclient-no-root        # wherever you cloned this fork
+./termux_bridge/run.sh printgpt
+```
+
+Run that command **first** - it starts polling immediately - and only then do
+the physical connect:
+
+1. Power OFF the target phone completely.
+2. Hold **both** volume-up and volume-down.
+3. Connect the USB cable while still holding them.
+4. Keep holding for a couple of seconds after connecting.
+5. A system popup asks for USB permission - **approve it within ~3 seconds**,
+   or the BROM window closes and you'll need to retry.
+
+If an OTG adapter is needed for the cable, it goes on the **host** phone (the
+one running Termux), not the target.
+
+Once you've confirmed the device responds (start with `printgpt` - read-only,
+no risk), you can run any other `mtk.py` command the same way, e.g.:
+
+```bash
+./termux_bridge/run.sh r boot boot.img
+./termux_bridge/run.sh r vbmeta vbmeta.img
+```
+
+## How it works
+
+```
+termux_bridge/run.sh
+  -> polls `termux-usb -l` in a loop (whole-second sleep, NOT sub-second -
+     Termux's shell doesn't reliably support `sleep 0.1`) until a device
+     path appears or ~25s elapses
+  -> termux-usb -r -e "bash <absolute-path>/run_mtk_wrapper.sh" "$DEV"
+       (device path LAST, after -e <command> - putting it earlier gives
+       "termux-usb: too many arguments")
+       (the command string is split on whitespace by termux-usb's own
+       callback binary, NOT run through a shell - so it must be exactly
+       "bash" + one absolute path with no spaces, no quoting tricks, no
+       inline env vars)
+termux_bridge/run_mtk_wrapper.sh   (receives the USB fd as $1)
+  -> exports MTK_TERMUX_USB_FD=$1, PYTHONPATH=<repo root>
+  -> exec python3 mtk.py <your command, read from a temp file run.sh wrote>
+mtkclient/Library/Port.py
+  -> sees MTK_TERMUX_USB_FD set, constructs TermuxUsbClass(fd=...) instead
+     of the normal UsbClass (upstream's pyusb-based backend)
+mtkclient/Library/Connection/termux_usb.py
+  -> wraps that already-open, already-permitted fd with libusb's
+     libusb_wrap_sys_device() (via raw ctypes against libusb-1.0.so, no
+     pyusb involved), claims the interface, and drives bulk/control
+     transfers directly - everything upstream's flashing/exploit code
+     calls on self.port still works unmodified, since this backend
+     implements the same usbread/usbwrite/ctrl_transfer surface.
+```
+
+The key fact this whole bridge rests on: Termux's `termux-usb` can hand a
+process a raw file descriptor for a USB device once the user approves a
+permission popup, but Termux has no raw `/dev/bus/usb` access of its own to
+open devices by VID/PID the normal way (what pyusb/libusb would do on
+desktop Linux). `libusb_wrap_sys_device()` (libusb >= 1.0.23) is the one
+libusb entry point built to consume an already-open fd instead of opening
+the device itself, which is exactly what this situation needs.
+
+## What's been verified vs. what hasn't
+
+Verified in a non-Android sandbox against a real `libusb-1.0.so.0` (1.0.27):
+`libusb_init`, `libusb_get_version`, and `libusb_wrap_sys_device` all have
+correct ctypes signatures and return clean, well-formed error codes (not
+crashes) when called with invalid/non-USB file descriptors. The full
+`Port.connect()` code path (env var -> `TermuxUsbClass` construction ->
+`libusb_wrap_sys_device` -> clean failure handling) was exercised end-to-end
+this way too.
+
+**Not yet verified** (no Termux runtime or MTK device available in that
+sandbox): the actual `libusb_claim_interface` / `libusb_bulk_transfer` calls
+against a real wrapped device, and the `termux-usb` shell integration itself.
+**Test with `printgpt` first** (read-only, reads the GPT partition table, no
+writes) before anything else, exactly as recommended below.
+
+## Cautions (carried forward - read before doing anything beyond `printgpt`)
+
+- This process can **hard-brick** the target device if something goes wrong
+  (wrong partition name, wrong image, power loss mid-flash, wrong `seccfg`
+  state). Always dump and keep `boot.img`/`vbmeta.img` backups before
+  unlocking or flashing anything.
+- **Bootloader unlock wipes all user data** on the target phone
+  (`mtk.py e metadata,userdata,md_udc` then `mtk.py da seccfg unlock`). This
+  is not reversible - back up anything you need off the target phone first.
+- MT8163 is an older/simpler MediaTek chipset with broad mtkclient support,
+  but if a command fails with an SLA/DAA-related error, check the upstream
+  README/docs for this chipset's current support notes - this changes over
+  time as MediaTek patches are found/patched.
+- A program left running in the background can be killed by Android at any
+  time; don't rely on this bridge for anything but a foreground, watched
+  session.
+
+## Troubleshooting
+
+- **`termux-usb: too many arguments`**: the device path must come after
+  `-e <command>`, not before it.
+- **`Unterminated quoted string` / `export: not a valid identifier`**: you're
+  hitting the non-shell-callback issue above - don't inline shell logic into
+  the `-e` command string, use the wrapper script.
+- **`No such file or directory` from termux-usb**: the wrapper path must be
+  absolute; `~/...` tilde expansion does not happen in this context.
+- **Permission popup never appears / times out**: you likely weren't already
+  polling before the physical connect, or the BROM window (~a few seconds)
+  had already closed. Re-run `run.sh` and try the connect sequence again.
+- **`libusb_wrap_sys_device failed`**: the fd Android handed over wasn't
+  valid/claimable - almost always means the permission popup wasn't approved
+  in time, or the device dropped out of BROM mode before the callback ran.

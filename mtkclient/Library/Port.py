@@ -27,7 +27,21 @@ class Port(metaclass=LogBase):
         self.config = mtk.config
         self.mtk = mtk
         self.serialportname = None
-        if serialportname is not None and serialportname != "":
+        termux_fd = os.environ.get("MTK_TERMUX_USB_FD")
+        if termux_fd is not None:
+            # No-root Android/Termux bridge: a raw, already-permitted USB file
+            # descriptor was handed to us by `termux-usb` (see
+            # termux_bridge/README.md). Wrap it instead of opening the device
+            # ourselves, which is what UsbClass/pyusb would otherwise try to do
+            # and which needs root under Termux.
+            from mtkclient.Library.Connection.termux_usb import TermuxUsbClass
+            forced_interface = None
+            itf_env = os.environ.get("MTK_TERMUX_USB_INTERFACE")
+            if itf_env is not None:
+                forced_interface = int(itf_env)
+            self.cdc = TermuxUsbClass(fd=int(termux_fd), loglevel=loglevel,
+                                       interface=forced_interface, portconfig=portconfig, devclass=10)
+        elif serialportname is not None and serialportname != "":
             self.cdc = SerialClass(portconfig=portconfig, loglevel=loglevel, devclass=10)
             self.cdc.setportname(serialportname)
         else:
