@@ -306,6 +306,12 @@ class TermuxUsbClass(DeviceClass):
         self.fast = False
         self.buffer = bytearray(1048576)
         self._ctx_inited = False
+        # Separate from self.connected (inherited from DeviceClass, and used
+        # by Port.py as the per-handshake-round bookkeeping flag): this
+        # tracks whether libusb_wrap_sys_device + claim_interface has ever
+        # actually succeeded on our one and only fd. See connect()/close()
+        # below for why the two must not be conflated.
+        self._wrapped = False
 
     def set_fast_mode(self, enabled):
         self.fast = bool(enabled)
@@ -314,30 +320,55 @@ class TermuxUsbClass(DeviceClass):
         return
 
     # -- connection lifecycle -------------------------------------------------
+    #
+    # Why self._wrapped and self.connected are kept separate (read this before
+    # touching connect()/close()): unlike the real UsbClass (pyusb/root),
+    # which can freely re-open /dev/bus/usb/BBB/DDD as many times as it
+    # likes, we only ever get ONE fd for the whole script run - termux-usb's
+    # permission grant is a one-shot handoff, and there is no mechanism here
+    # to ask it for a second fd mid-process.
+    #
+    # mtkclient's own retry logic treats "connected" as a per-handshake-round
+    # flag, not "do we still hold a valid USB handle": Port.wait_for_device()
+    # calls self.cdc.connect() again every time it starts a new handshake
+    # phase, and - this is the part that actually bit us on real hardware -
+    # mtk_preloader.py's init() calls self.mtk.port.close() DIRECTLY (not
+    # through connect()) every time a handshake attempt fails, as part of its
+    # own "ask the user to reconnect" retry loop:
+    #     while not res and tries < 1000:
+    #         res = self.mtk.port.handshake(maxtries=maxtries)
+    #         if not res:
+    #             self.mtk.port.close()   # <-- reaches TermuxUsbClass.close()
+    #             tries += 1
+    # On the real backend that close()+reconnect is harmless: the OS device
+    # node persists and pyusb/libusb can just reopen it by vid/pid. For us it
+    # is fatal if close() actually tears down the libusb handle:
+    # libusb_wrap_sys_device() hands libusb ownership of the fd, and
+    # libusb_close() on that handle closes the underlying OS descriptor along
+    # with it - permanently. There is no second fd to fall back on, so once
+    # that happens every later connect() attempt fails with "fd not
+    # valid/claimable" forever, which looks exactly like the device vanishing
+    # but is actually us destroying our only handle on command.
+    #
+    # The fix: self._wrapped tracks the ACTUAL one-time libusb resource (did
+    # wrap_sys_device + claim_interface ever succeed) and is never reset once
+    # True. self.connected stays Port.py's per-round bookkeeping flag, free
+    # to flip False/True on every handshake attempt exactly as upstream
+    # expects, WITHOUT touching the underlying handle:
+    #   - connect(): if already _wrapped, just set connected=True and return
+    #     - no re-wrap, ever, after the first success.
+    #   - close(): never calls into libusb at all; just sets connected=False
+    #     so Port.py's retry/loop bookkeeping behaves normally. The handle
+    #     stays claimed and alive until the whole script process exits
+    #     (normal OS/process teardown releases it then, same as it would for
+    #     any other open fd).
+    # If the device really has physically disappeared, that surfaces as an
+    # ordinary I/O error on the next bulk/control transfer, which mtkclient's
+    # handshake/retry loops already handle - same as a transfer failing
+    # mid-stream on any other backend.
     def connect(self, ep_in=-1, ep_out=-1):
-        # IMPORTANT: unlike the real UsbClass (pyusb/root), which can freely
-        # re-open /dev/bus/usb/BBB/DDD as many times as it likes, we only
-        # ever get ONE fd for the whole script run - termux-usb's permission
-        # grant is a one-shot handoff, and there is no mechanism here to ask
-        # it for a second fd mid-process. mtkclient's own retry logic (e.g.
-        # Port.wait_for_device) calls connect() again every time it starts a
-        # new handshake phase (BROM -> Preloader, a retry after a failed
-        # handshake, etc.) even though the device was never actually
-        # unplugged - on real USB that's a harmless no-op reopen. Here it is
-        # NOT harmless: libusb_wrap_sys_device() hands libusb ownership of
-        # the fd, and libusb_close() on that handle closes the underlying OS
-        # descriptor along with it. A naive "close() then re-wrap the same
-        # fd" on a second connect() call therefore destroys our only fd and
-        # makes every subsequent attempt fail with "fd not valid" - not
-        # because the device went away, but because WE closed it.
-        #
-        # So: once we're already connected, treat connect() as a no-op
-        # success rather than tearing anything down. If the device really
-        # has disappeared, that will surface as I/O errors on the next
-        # bulk/control transfer (usbread/usbwrite/ctrl_transfer), which
-        # mtkclient's handshake/retry loops already handle - exactly as it
-        # would if a transfer failed mid-stream on any other backend.
-        if self.connected:
+        if self._wrapped:
+            self.connected = True
             return True
 
         # Must be set BEFORE libusb_init(), on a NULL context, to apply as
@@ -387,6 +418,7 @@ class TermuxUsbClass(DeviceClass):
             self._cleanup_ctx()
             return False
 
+        self._wrapped = True
         self.connected = True
         return True
 
@@ -463,14 +495,30 @@ class TermuxUsbClass(DeviceClass):
             self._ctx_inited = False
 
     def close(self, reset=False):
-        if self.connected:
-            try:
-                if self.interface != -1:
-                    _LIB.libusb_release_interface(self.handle, self.interface)
-            except Exception:
-                pass
-            self._cleanup_ctx()
-            self.connected = False
+        # Deliberately does NOT touch the underlying libusb handle/interface
+        # claim - see the long comment above connect() for the full why.
+        # Short version: this fd is the only one we will ever get for the
+        # whole script run. mtkclient calls Port.close() (which reaches
+        # here) from two very different kinds of place - mid-process retry
+        # loops that expect to reconnect a moment later (e.g.
+        # mtk_preloader.py's handshake retry) as well as end-of-command
+        # cleanup that's genuinely done with the device - and there is no
+        # reliable way to tell those apart from inside close() itself.
+        # Actually releasing the handle here is only ever safe for the
+        # second kind and fatal for the first (it destroys the one fd we
+        # have, permanently, with no way to get another). So we never do it:
+        # leaving the handle open a little longer than strictly necessary
+        # costs nothing - normal OS process-exit cleanup releases it anyway
+        # once mtk.py finishes - while tearing it down even some of the time
+        # reintroduces the exact "destroyed our only fd" bug this backend
+        # exists to avoid.
+        #
+        # `reset` (a real USB bus reset some callers request at the very end
+        # of a command) is intentionally not implemented here either -
+        # issuing one on a termux-usb-wrapped fd is unexplored territory and
+        # not needed for read-only commands like printgpt; revisit if/when a
+        # command that actually needs it is attempted.
+        self.connected = False
 
     # -- raw transfers ---------------------------------------------------------
     def _bulk_write(self, endpoint, data, timeout=None):

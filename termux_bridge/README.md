@@ -162,21 +162,39 @@ succeeds. This is the furthest the bridge has gotten so far.
 
 What that same run also surfaced, and what was fixed as a result: once
 mtkclient moves past the initial BROM handshake into Preloader
-initialization, it calls `Port.wait_for_device()`/`connect()` again as
-part of its own retry logic - harmless on the real (root) USB backend,
-where re-opening `/dev/bus/usb/BBB/DDD` is always possible, but fatal
-here: this backend only ever gets **one** fd for the whole script run
-(termux-usb's permission grant is a one-shot handoff), and the old
-`connect()` unconditionally closed and re-wrapped it on every call.
-`libusb_close()` on a `libusb_wrap_sys_device`-created handle also closes
-the underlying OS fd, so that second `connect()` destroyed the only fd
-we had, and every attempt after that failed with "fd not valid" - not
-because the device had gone anywhere, but because the bridge had just
-closed its own only handle to it. Fixed by making `connect()` a no-op
-success once already connected, instead of tearing down and re-wrapping;
-a transfer against a device that's genuinely gone will now surface as an
-ordinary I/O error on the next read/write, which mtkclient's existing
-retry loops already handle. Not yet re-tested on real hardware since this
+initialization, `mtk_preloader.py`'s own retry loop calls
+`self.mtk.port.close()` **directly** every time a handshake attempt fails
+(not through `connect()` at all) - harmless on the real (root) USB
+backend, where re-opening `/dev/bus/usb/BBB/DDD` by vid/pid is always
+possible, but fatal here: this backend only ever gets **one** fd for the
+whole script run (termux-usb's permission grant is a one-shot handoff),
+and the old `close()` tore down the libusb handle every time it was
+called. `libusb_close()` on a `libusb_wrap_sys_device`-created handle also
+closes the underlying OS fd, so that very first retry-triggered `close()`
+destroyed the only fd we had, and every `connect()` attempt after that
+failed with "fd not valid" - not because the device had gone anywhere,
+but because the bridge had just closed its own only handle to it on
+upstream's own instruction. (An earlier fix attempt only guarded
+`connect()`'s own redundant self-close and missed this direct `close()`
+call entirely - real hardware testing caught that the first fix didn't
+actually change the symptom.)
+
+Fixed properly this time by splitting the bookkeeping: a new `_wrapped`
+flag tracks the one-time libusb resource and is set once and never reset;
+`self.connected` stays Port.py's per-handshake-round flag, free to flip
+on every retry exactly as upstream expects. `connect()` only ever does
+the real wrap once (`if self._wrapped: return True` short-circuits every
+later call); `close()` no longer touches libusb at all - it just clears
+`connected` so Port.py's loop bookkeeping behaves normally, leaving the
+handle alive until the whole script process exits (normal OS cleanup
+releases it then). Verified in the sandbox against a scripted libusb stub
+that replays the exact real-device sequence (wrap once, then `close()`
+called directly several times the way `mtk_preloader.py`'s retry loop
+does, each followed by another `connect()`) and asserts the real wrap/
+close calls only ever happen once. A transfer against a device that's
+genuinely gone will still surface as an ordinary I/O error on the next
+read/write, which mtkclient's existing retry loops already handle. Not
+yet re-tested on real hardware since this
 fix - that's the next thing to try.
 
 **Still not fully verified**: a complete `printgpt` run (bulk-transfer
